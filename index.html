@@ -598,4 +598,225 @@
           const jx = x + (Math.random() - 0.5) * dotSpacing * 0.6;
           const jy = y + (Math.random() - 0.5) * dotSpacing * 0.6;
           const px = Math.min(w * dpr - 1, Math.max(0, Math.round(jx * dpr)));
-          const p
+          const py = Math.min(h * dpr - 1, Math.max(0, Math.round(jy * dpr)));
+          const alpha = imgData[(py * w * dpr + px) * 4 + 3];
+          if(alpha > 90 && Math.random() < 0.94){
+            const localX = jx - padding;
+            const seg = chars.find(c => localX >= c.xStart - 1 && localX < c.xEnd + 1);
+            const charIdx = (seg && seg.idx !== undefined) ? seg.idx : 0;
+            points.push({ x: jx, y: jy, charIdx });
+          }
+        }
+      }
+      return points;
+    }
+
+    const easeSettle = t => 1 - Math.pow(1 - t, 3);   // 聚合:快進、慢慢定下來
+    const easeDrift  = t => t * t * t;                 // 消散:慢啟動、逐漸加速飄散
+
+    function spawnCard(m){
+      const age = Date.now() - m.time;
+      if(age >= LIFETIME) return;
+      seenIds.add(m.id);
+
+      const size = 16 + Math.random() * 26;
+      const layout = computeLayout(m.text, size);
+      const points = samplePoints(layout, size);
+      const totalChars = Math.max(1, layout.charCount);
+      const charStagger = Math.max(10, Math.min(55, 480 / totalChars)); // 每個字的時間差,字多時自動壓縮總長
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+
+      const card = document.createElement('div');
+      card.className = 'msg-card';
+      const top = 6 + Math.random() * 76;
+      const left = 4 + Math.random() * 74;
+      const rotate = (Math.random() * 6 - 3).toFixed(1);
+      card.style.top = top + '%';
+      card.style.left = left + '%';
+      card.style.width = layout.w + 'px';
+      card.style.height = layout.h + 'px';
+      card.style.transform = `rotate(${rotate}deg)`;
+
+      const canvas = document.createElement('canvas');
+      canvas.className = 'assemble-canvas';
+      canvas.width = layout.w * dpr; canvas.height = layout.h * dpr;
+      canvas.style.width = layout.w + 'px'; canvas.style.height = layout.h + 'px';
+      const ctx = canvas.getContext('2d');
+      ctx.scale(dpr, dpr);
+
+      const textLayer = document.createElement('div');
+      textLayer.className = 'text-layer';
+      textLayer.style.fontSize = size + 'px';
+      textLayer.style.lineHeight = layout.lineHeight + 'px';
+      textLayer.style.padding = layout.padding + 'px';
+      textLayer.style.width = layout.w + 'px';
+      textLayer.textContent = m.text;
+      const wobbleDur = (7 + Math.random() * 3).toFixed(2);
+      const wobbleDelay = (Math.random() * 5).toFixed(2);
+      textLayer.style.animationDuration = wobbleDur + 's';
+      textLayer.style.animationDelay = '-' + wobbleDelay + 's';
+      textLayer.style.opacity = '0';
+
+      card.appendChild(canvas);
+      card.appendChild(textLayer);
+      board.appendChild(card);
+
+      const dotRadius = Math.max(0.4, size / 48); // 更細緻
+      const perPoint = points.map(p => {
+        // 統一往右上方飄散/匯聚的方向,每顆粒角度跟距離略有差異,保持自然感
+        const angleDeg = 25 + Math.random() * 45;   // 右上 25°~70°
+        const angleRad = angleDeg * Math.PI / 180;
+        const mag = (40 + Math.random() * 85) * (size / 24);
+        const dx = mag * Math.cos(angleRad) + (Math.random() - 0.5) * 12;
+        const dy = -mag * Math.sin(angleRad) + (Math.random() - 0.5) * 12;
+        const charDelay = p.charIdx * charStagger;
+        const jitter = Math.random() * 45;
+        return {
+          target: p,
+          scatter: { x: p.x + dx, y: p.y + dy },
+          inDelay: charDelay + jitter,
+          inDuration: 260 + Math.random() * 180,
+          outDelay: charDelay + jitter,
+          outDuration: 320 + Math.random() * 240
+        };
+      });
+
+      // 用「本體顆粒 + 外圍一圈淡淡暈開的光暈」疊加,模擬模糊感,比真正的高斯模糊省效能很多
+      function drawFrame(elapsed, delayKey, durationKey, fromKey, toKey, easeFn, reverseAlpha){
+        ctx.clearRect(0, 0, layout.w, layout.h);
+        perPoint.forEach(p => {
+          const local = elapsed - p[delayKey];
+          const t = Math.min(1, Math.max(0, local / p[durationKey]));
+          const e = easeFn(t);
+          const from = p[fromKey], to = p[toKey];
+          const x = from.x + (to.x - from.x) * e;
+          const y = from.y + (to.y - from.y) * e;
+          const alpha = reverseAlpha ? (1 - e) : e;
+          const r = dotRadius * (reverseAlpha ? (1 - 0.4 * e) : (0.3 + 0.7 * e));
+          const blurT = Math.sin(t * Math.PI); // 動作中段最模糊,起點終點清楚
+          if(blurT > 0.04){
+            ctx.globalAlpha = alpha * blurT * 0.22;
+            ctx.beginPath();
+            ctx.arc(x, y, r * (2.4 + blurT * 1.8), 0, Math.PI * 2);
+            ctx.fill();
+          }
+          ctx.globalAlpha = alpha;
+          ctx.beginPath();
+          ctx.arc(x, y, r, 0, Math.PI * 2);
+          ctx.fill();
+        });
+        ctx.globalAlpha = 1;
+      }
+      ctx.fillStyle = '#111111';
+
+      // ---- 聚合:顆粒物理移動到文字形狀,同一個時鐘同步驅動文字淡入,單一連續動作 ----
+      const totalIn = Math.max(600, ...perPoint.map(p => p.inDelay + p.inDuration)) + 60;
+      const revealStart = totalIn * 0.5; // 過半就開始跟顆粒交疊淡入,不是等顆粒全部到位才觸發
+      const inStartT = performance.now();
+
+      function assembleFrame(now){
+        const elapsed = now - inStartT;
+        drawFrame(elapsed, 'inDelay', 'inDuration', 'scatter', 'target', easeSettle, false);
+
+        const revealT = Math.min(1, Math.max(0, (elapsed - revealStart) / (totalIn - revealStart)));
+        textLayer.style.opacity = String(revealT);
+        canvas.style.opacity = String(1 - revealT);
+
+        if(elapsed < totalIn){
+          requestAnimationFrame(assembleFrame);
+        }else{
+          textLayer.style.opacity = '1';
+          canvas.style.opacity = '0';
+          textLayer.classList.add('visible'); // 定格後才開始呼吸晃動
+        }
+      }
+      requestAnimationFrame(assembleFrame);
+
+      // ---- 消散:文字淡出的同時,顆粒同步淡入並物理往外飄散,同樣是單一連續動作 ----
+      function disperse(){
+        textLayer.classList.remove('visible');
+        const totalOut = Math.max(700, ...perPoint.map(p => p.outDelay + p.outDuration)) + 60;
+        const fadeOutEnd = totalOut * 0.4; // 文字在前 40% 時間內退場,顆粒同步浮現接手
+        const outStartT = performance.now();
+
+        function disperseFrame(now){
+          const elapsed = now - outStartT;
+          drawFrame(elapsed, 'outDelay', 'outDuration', 'target', 'scatter', easeDrift, true);
+
+          const fadeT = Math.min(1, Math.max(0, elapsed / fadeOutEnd));
+          textLayer.style.opacity = String(1 - fadeT);
+          canvas.style.opacity = String(Math.min(1, fadeT * 1.3));
+
+          if(elapsed < totalOut){
+            requestAnimationFrame(disperseFrame);
+          }else{
+            card.remove();
+            seenIds.delete(m.id);
+            // 注意:這裡只從畫面上移除,不會刪除資料庫紀錄,回覆紀錄頁仍看得到
+          }
+        }
+        requestAnimationFrame(disperseFrame);
+      }
+
+      const remaining = LIFETIME - age;
+      setTimeout(disperse, remaining);
+    }
+
+    async function pollWall(){
+      const list = await loadMessages();
+      list.forEach(m => { if(!seenIds.has(m.id)) spawnCard(m); });
+    }
+
+    document.fonts.ready.then(() => {
+      pollWall();
+      setInterval(pollWall, 3000);
+    });
+  }
+
+  // ---------- SUBMIT VIEW ----------
+  if(route === 'submit'){
+    const input = document.getElementById('msg-input');
+    const count = document.getElementById('count');
+    const btn = document.getElementById('send-btn');
+    const status = document.getElementById('status');
+    const questionEl = document.getElementById('question-text');
+
+    loadQuestions().then(qs => {
+      questionEl.textContent = qs[Math.floor(Math.random() * qs.length)];
+    });
+
+    if(NEEDS_SETUP){
+      status.textContent = '資料庫還沒設定好,暫時無法送出';
+      status.className = 'status-msg err';
+      btn.disabled = true;
+    }
+
+    input.addEventListener('input', () => { count.textContent = input.value.length; });
+
+    btn.addEventListener('click', async () => {
+      const text = input.value.trim();
+      if(!text){
+        status.textContent = '請先輸入文字';
+        status.className = 'status-msg err';
+        return;
+      }
+      btn.disabled = true;
+      status.textContent = '送出中…';
+      status.className = 'status-msg';
+      try{
+        await pushMessage(text);
+        input.value = '';
+        count.textContent = '0';
+        status.textContent = '已送出,快看看大螢幕吧!';
+        status.className = 'status-msg ok';
+      }catch(e){
+        status.textContent = '送出失敗,請再試一次';
+        status.className = 'status-msg err';
+      }finally{
+        btn.disabled = false;
+      }
+    });
+  }
+</script>
+</body>
+</html>
